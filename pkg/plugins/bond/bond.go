@@ -144,77 +144,72 @@ func (sm *StockMonitor) AddStockAlert(stockCode string, alertPrice float64, stoc
 	fmt.Printf("✅ 已添加监控: %s(%s), 提醒价格: %.2f元\n", stockName, stockCode, alertPrice)
 }
 
-// GetStockPrice 获取股票实时价格（新浪财经API）
-func (sm *StockMonitor) GetStockPrice(stockCode string) (*StockData, error) {
-	// 构造股票代码
-	var code string
-	if strings.HasPrefix(stockCode, "6") || strings.HasPrefix(stockCode, "5") {
-		code = "sh" + stockCode
-	} else if strings.HasPrefix(stockCode, "hk") {
-		code = stockCode
-	} else {
-		code = "sz" + stockCode
+// tencentCode 构造腾讯行情代码：6/5 开头为沪市，hk 开头为港股，其余为深市
+func tencentCode(stockCode string) string {
+	if strings.HasPrefix(stockCode, "hk") {
+		return stockCode
 	}
+	if strings.HasPrefix(stockCode, "6") || strings.HasPrefix(stockCode, "5") {
+		return "sh" + stockCode
+	}
+	return "sz" + stockCode
+}
 
-	// 构建请求URL
-	url := fmt.Sprintf("http://hq.sinajs.cn/list=%s", code)
+// GetStockPrice 获取股票实时价格（腾讯财经API，A股/港股通用，无需 Referer）
+func (sm *StockMonitor) GetStockPrice(stockCode string) (*StockData, error) {
+	code := tencentCode(stockCode)
+	url := fmt.Sprintf("https://qt.gtimg.cn/q=%s", code)
 
-	// 创建HTTP客户端
 	client := &http.Client{Timeout: 10 * time.Second}
 
-	// 创建请求
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	// 设置请求头
-	req.Header.Set("Referer", "http://finance.sina.com.cn/")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-	// 发送请求
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	// 读取响应数据
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("接口返回异常状态码: %d", resp.StatusCode)
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 
-	// 解析数据
-	// 数据格式: var hq_str_sh600000="浦发银行,12.35,12.36,...";
-	// 将 GBK 编码转换为 UTF-8
+	// 腾讯返回 GBK 编码，先转 UTF-8
+	// 数据格式: v_sh600036="1~招商银行~600036~42.51~42.47~...";
 	decoder := mahonia.NewDecoder("gbk")
 	if decoder == nil {
 		return nil, fmt.Errorf("不支持的编码: gbk")
 	}
-
 	dataStr := decoder.ConvertString(string(body))
+
 	start := strings.Index(dataStr, `="`)
 	end := strings.Index(dataStr, `";`)
-
-	if start == -1 || end == -1 {
-		return nil, fmt.Errorf("无效的响应数据")
+	if start == -1 || end == -1 || end <= start {
+		return nil, fmt.Errorf("无效的响应数据: %q", strings.TrimSpace(dataStr))
 	}
 
-	stockInfo := dataStr[start+2 : end]
-	fields := strings.Split(stockInfo, ",")
-	if len(fields) < 3 {
-		return nil, fmt.Errorf("数据格式错误")
+	fields := strings.Split(dataStr[start+2:end], "~")
+	if len(fields) < 4 {
+		return nil, fmt.Errorf("数据格式错误: %q", dataStr[start+2:end])
 	}
 
-	// 解析当前价格（第3个字段）
+	// 第4个字段(fields[3])为当前价格，A股与港股一致
 	currentPrice, err := strconv.ParseFloat(fields[3], 64)
 	if err != nil {
 		return nil, fmt.Errorf("解析价格失败: %v", err)
 	}
 
 	return &StockData{
-		Name:  fields[0],
+		Name:  fields[1],
 		Price: currentPrice,
 		Time:  time.Now().Format("2006-01-02 15:04:05"),
 	}, nil
